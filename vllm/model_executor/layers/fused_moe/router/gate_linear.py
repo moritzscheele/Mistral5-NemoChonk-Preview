@@ -26,8 +26,8 @@ logger = init_logger(__name__)
 class GateLinear(ReplicatedLinear):
     """MoE gate linear layer with multi-tier GEMM dispatch:
 
-    1. cuteDSL ll_bf16_gemm (SM90+, M<=16, bf16 in, fp32 out,
-       any shape w/ K divisible by 8)
+    1. cuteDSL ll_bf16_gemm (SM90+, M<=16 or M<=32 on SM12x, bf16 in,
+       fp32 out, any shape w/ K divisible by 8)
     2. fp32 specialized kernel (bf16/fp32 in, fp32 out; SM90+
        model-specific shapes and batch limits, gfx950 any shape with M<=32)
     3. cuteDSL ll_fp32w_gemm (SM90+, M<=32, bf16/fp32 in, fp32 out,
@@ -116,6 +116,15 @@ class GateLinear(ReplicatedLinear):
         can_use_specialized_kernels &= self.is_unquantized
 
         self.allow_specialized_router_gemm = can_use_specialized_kernels
+        # SM12x lacks the fp32/bf16x3/ll_fp32w kernels but runs ll_bf16_gemm.
+        is_sm12x = current_platform.is_cuda() and (
+            current_platform.is_device_capability_family(120)
+        )
+        self._ll_bf16_capable = can_use_specialized_kernels or (
+            is_sm12x and self.is_unquantized and not bias and not batch_invariant
+        )
+        if is_sm12x:
+            self.LL_BF16_MAX_TOKENS = max(self.LL_BF16_MAX_TOKENS, 32)
 
         # fp32 specialized kernel eligibility (exact dims, fp32 weight)
         self.allow_fp32_router_gemm = (
@@ -194,21 +203,13 @@ class GateLinear(ReplicatedLinear):
         # SM90+ required because:
         # 1. PDL support. Both dot-product and split-K kernels.
         # 2. Thread Block Clusters. Split-K kernel for cross-CTA reduction.
-        self.allow_ll_bf16_gemm = False
+        self.allow_ll_bf16_gemm = self._ll_bf16_eligible(self.out_dtype)
         self.allow_ll_fp32w_gemm = False
         if can_use_specialized_kernels:
-            from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
-                is_available as is_ll_bf16_gemm_available,
-            )
             from vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w import (
                 is_available as is_ll_fp32w_gemm_available,
             )
 
-            self.allow_ll_bf16_gemm = (
-                is_ll_bf16_gemm_available()
-                and self.weight.dtype == torch.bfloat16
-                and self.out_dtype == torch.float32
-            )
             self.allow_ll_fp32w_gemm = (
                 is_ll_fp32w_gemm_available()
                 and self.weight.dtype == torch.float32
@@ -252,6 +253,19 @@ class GateLinear(ReplicatedLinear):
             a_dtypes=(torch.bfloat16, torch.float32),
         )
 
+    def _ll_bf16_eligible(self, out_dtype: torch.dtype | None) -> bool:
+        if not self._ll_bf16_capable:
+            return False
+        from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+            is_available as is_ll_bf16_gemm_available,
+        )
+
+        return (
+            is_ll_bf16_gemm_available()
+            and self.weight.dtype == torch.bfloat16
+            and out_dtype == torch.float32
+        )
+
     def set_out_dtype(self, out_dtype: torch.dtype) -> None:
         """Set output dtype for the router logits after init.
 
@@ -274,19 +288,12 @@ class GateLinear(ReplicatedLinear):
             self._rocm_bf16x3_weight_eligible and out_dtype == torch.float32
         )
 
+        self.allow_ll_bf16_gemm = self._ll_bf16_eligible(out_dtype)
         if self.allow_specialized_router_gemm:
-            from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
-                is_available as is_ll_bf16_gemm_available,
-            )
             from vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w import (
                 is_available as is_ll_fp32w_gemm_available,
             )
 
-            self.allow_ll_bf16_gemm = (
-                is_ll_bf16_gemm_available()
-                and self.weight.dtype == torch.bfloat16
-                and out_dtype == torch.float32
-            )
             self.allow_ll_fp32w_gemm = (
                 is_ll_fp32w_gemm_available()
                 and self.weight.dtype == torch.float32

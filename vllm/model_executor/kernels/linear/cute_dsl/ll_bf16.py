@@ -31,6 +31,8 @@ def is_available() -> bool:
 _DEFAULT_DOTPROD_BS = 128
 _DEFAULT_DOTPROD_MAX_M = 4
 _DEFAULT_SPLITK_CONFIG = (6, 4)
+# Fewer, deeper splits: (6, 4) loses to cuBLAS at M=32 on SM12x.
+_SM120_DEFAULT_SPLITK_CONFIG = (2, 4)
 
 # ll_bf16 router shapes covered by warmup/tuning:
 # (4096, 256)  # DSV4-Flash
@@ -122,9 +124,14 @@ class LLBf16Gemm:
                 backend="dotprod", M=M, K=K, bs=bs, output_dtype=output_dtype
             )
 
-        split_k, num_stages = tuned_splitk.get((K, N), {}).get(
-            M, _DEFAULT_SPLITK_CONFIG
+        from vllm.platforms import current_platform
+
+        default = (
+            _SM120_DEFAULT_SPLITK_CONFIG
+            if current_platform.is_device_capability_family(120)
+            else _DEFAULT_SPLITK_CONFIG
         )
+        split_k, num_stages = tuned_splitk.get((K, N), {}).get(M, default)
         return self.CompileKey(
             backend="splitk",
             split_k=split_k,

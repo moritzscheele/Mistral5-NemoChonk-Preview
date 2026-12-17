@@ -487,19 +487,20 @@ def test_gate_linear_non_fp32_out_dtype_disables_ll_bf16(monkeypatch):
     assert not gate.allow_ll_bf16_gemm
 
 
-def test_gate_linear_m_gt_16_falls_back(monkeypatch):
+def test_gate_linear_above_max_tokens_falls_back(monkeypatch):
     gate = _make_gate_linear(monkeypatch, params_dtype=torch.bfloat16)
-    x = torch.randn(17, 2048, dtype=torch.bfloat16, device="cuda")
+    M = gate.LL_BF16_MAX_TOKENS + 1
+    x = torch.randn(M, 2048, dtype=torch.bfloat16, device="cuda")
 
     def fail_ll_bf16_gemm(hidden_states, router_weight):
-        raise AssertionError("ll_bf16_gemm should not run for M > 16")
+        raise AssertionError("ll_bf16_gemm should not run above its max tokens")
 
     monkeypatch.setattr(
         "vllm.model_executor.kernels.linear.cute_dsl.ll_bf16.ll_bf16_gemm",
         fail_ll_bf16_gemm,
     )
     out, _ = gate(x)
-    assert out.shape == (17, 64)
+    assert out.shape == (M, 64)
     assert out.dtype == torch.float32
 
 

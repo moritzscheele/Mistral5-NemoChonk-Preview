@@ -33,6 +33,7 @@ def _make_gate(
     on_gfx950: bool = False,
     on_gfx1250: bool = False,
     parallel_world_size: int = 1,
+    capability_family: int | None = None,
 ) -> GateLinear:
     """Build a GateLinear with platform predicates mocked, no GPU needed."""
     for target in (
@@ -52,7 +53,11 @@ def _make_gate(
     monkeypatch.setattr(platform, "is_cuda", lambda: is_cuda)
     monkeypatch.setattr(platform, "is_rocm", lambda: is_rocm)
     monkeypatch.setattr(platform, "is_device_capability", lambda *a, **k: False)
-    monkeypatch.setattr(platform, "is_device_capability_family", lambda *a, **k: False)
+    monkeypatch.setattr(
+        platform,
+        "is_device_capability_family",
+        lambda family, *a, **k: family == capability_family,
+    )
     if is_rocm:
         import vllm.platforms.rocm as rocm_platform
 
@@ -370,3 +375,35 @@ def test_rocm_bf16x3_dispatch_uses_aiter_below_min_tokens(
     out = gate_linear_mod.rocm_bf16x3_router_gemm_dispatch_impl(x, w, split)
     assert out.shape == (m, 128) and out.dtype == torch.float32
     assert calls == ([] if path == "linear" else [path])
+
+
+def test_sm12x_enables_ll_bf16_only(monkeypatch):
+    # SM12x has ll_bf16_gemm but not the SM90/SM100 fp32, bf16x3 and ll_fp32w
+    # router kernels, so only tier 1 may turn on.
+    import vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 as ll_bf16
+
+    monkeypatch.setattr(ll_bf16, "is_available", lambda: True)
+    gate = _make_gate(
+        monkeypatch, is_rocm=False, is_cuda=True, capability_family=120,
+        out_dtype=None,
+    )
+    assert not gate.allow_ll_bf16_gemm
+    gate.set_out_dtype(torch.float32)
+    assert gate.allow_ll_bf16_gemm
+    assert gate.LL_BF16_MAX_TOKENS == 32
+    assert not gate.allow_specialized_router_gemm
+    assert not gate.allow_ll_fp32w_gemm
+
+
+@pytest.mark.parametrize("family,expected", [(120, (2, 4)), (None, (6, 4))])
+def test_ll_bf16_splitk_default_per_arch(monkeypatch, family, expected):
+    # (6, 4) is slower than cuBLAS at M=32 on SM12x.
+    import vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 as ll_bf16
+
+    platform = gate_linear_mod.current_platform
+    monkeypatch.setattr(platform, "is_device_capability", lambda *a, **k: False)
+    monkeypatch.setattr(
+        platform, "is_device_capability_family", lambda f, *a, **k: f == family
+    )
+    key = ll_bf16.LLBf16Gemm().dispatch(M=32, K=3072, N=512)
+    assert (key.split_k, key.num_stages) == expected
